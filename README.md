@@ -16,6 +16,7 @@ A simple chat interface for running **LLMs up to 13B** on a small GPU. It runs i
 ![Settings](assets/gui-settings.png)
 
 **Chat**
+- **Image input for multimodal models** (for example Qwen3.5 9B). Attach, paste or drag in up to 4 images per message and ask about them. The image button is locked until a multimodal model is loaded, and the server refuses images for text-only models.
 - Wide chat view with streaming replies, Markdown and code blocks, copy, regenerate and stop.
 - System prompt, max new tokens, temperature, top-p and repetition penalty in the Settings dialog.
 - Tokens and speed shown under each reply. Export or clear the chat any time.
@@ -24,6 +25,15 @@ A simple chat interface for running **LLMs up to 13B** on a small GPU. It runs i
 - The **log** button shows all of the engine's output: Python prints and warnings, Hugging Face download progress, bitsandbytes/CUDA messages and the Cloudflare tunnel.
 
 ![Log](assets/gui-log.png)
+
+## Multimodal models (images)
+
+Pick **Qwen3.5 9B (vision)** from the presets, or paste any vision-language repo, and press **Load model**. EasyLLM checks the model's config: if it has a vision encoder and its image processor loads, the header shows `· vision` and the image button unlocks. For any other model the button stays locked.
+
+- Images are shrunk to 896 px on the long side (in the browser and again on the server), so each one costs roughly 1000 tokens of context.
+- 4-bit keeps the vision encoder in 16-bit (quantizing it hurts quality), so a 9B vision model needs about 2 GiB more than a text-only 9B. It still fits on a free T4 in 4-bit.
+- Qwen3.5 needs `transformers>=5.2`. The notebook installs it; locally run `pip install -U -r requirements.txt`.
+- Image bytes stay in memory only: after a page reload the chat keeps the text and shows how many images were attached.
 
 ## How to use it
 

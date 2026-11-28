@@ -5,10 +5,13 @@
     python gui/easyllm_gui.py --tunnel ...    Colab: public Cloudflare quick tunnel protected by a key
 """
 import argparse
+import base64
 import hmac
+import io
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import threading
@@ -32,6 +35,15 @@ ACCESS_KEY = os.environ.get("EASYLLM_KEY", "")
 GIB = 1024 ** 3
 BPP = {"fp16": 2.0, "8bit": 1.1, "4bit": 0.62}  # approx. bytes per parameter incl. quant overhead (same as the web page)
 KV_RESERVE = 1.5 * GIB  # VRAM kept free for prefill activations on top of the KV cache
+# Image input (multimodal models only)
+MAX_IMAGES = 4            # per message
+MAX_IMAGES_TOTAL = 8      # per request, across the whole conversation (each image costs roughly 1000 tokens)
+MAX_IMG_SIDE = 896        # longest side in pixels; larger images are shrunk before they reach the model
+MAX_IMG_BYTES = 12 * 1024 * 1024
+# bitsandbytes must not quantize the vision encoder / projector / output head: it hurts quality and can break the model.
+VISION_SKIP = ["visual", "vision_tower", "vision_model", "multi_modal_projector", "lm_head"]
+# demo mode only: pretend these model names are multimodal
+DEMO_VISION = re.compile(r"qwen3[._-]?5|[-_]vl\b|vision|llava|gemma[-_]?3|pixtral|llama[-_]?4", re.I)
 try:
     VERSION = open(os.path.join(ROOT, "VERSION"), encoding="utf-8").read().strip()
 except OSError:
@@ -42,7 +54,6 @@ except OSError:
 # bitsandbytes, CUDA...) and, via ingest(), the cloudflared tunnel.
 import codecs
 import logging
-import re
 import sys
 
 _LOG, _LOG_LOCK, _SEQ = [], threading.Lock(), [0]
@@ -186,6 +197,9 @@ def friendly(e):
                 "(the notebook installs it automatically on a fresh run).")
     if type(e) is RuntimeError:  # our own messages (preflight, context limit): already readable
         return s
+    if "does not recognize this architecture" in s or ("model type" in s and "transformers" in s.lower()):
+        return ("This model is newer than the installed transformers. Run pip install -U \"transformers>=5.2\", then restart "
+                "the session (in Colab: Runtime > Restart session) and start EasyLLM again. Qwen3.5 needs transformers 5.2 or newer.")
     if "401" in s or "gated" in s.lower() or "GatedRepoError" in n:
         return "This model is gated. Accept its license on Hugging Face and add an HF token (Colab secret HF_TOKEN or the Advanced field)."
     if "404" in s or "RepositoryNotFound" in n:
@@ -230,8 +244,9 @@ def _guess_params(name):
 
 def _preflight(model_id, quant, token, gpu_total_gib):
     """Before downloading tens of GB: will the weights fit in VRAM, and is there enough disk? Raises RuntimeError if not.
-    Returns True when the repo is already quantized (bitsandbytes 4-bit checkpoint). Network errors here are not fatal."""
-    prequant = False
+    Returns (prequant, vision): prequant is True when the repo is already quantized (bitsandbytes 4-bit checkpoint),
+    vision is True when the model is multimodal (its config has a vision encoder). Network errors here are not fatal."""
+    prequant = vision = False
     try:
         from transformers import AutoConfig
 
@@ -239,6 +254,7 @@ def _preflight(model_id, quant, token, gpu_total_gib):
         prequant = getattr(cfg, "quantization_config", None) is not None
         if not prequant and hasattr(cfg, "text_config"):
             prequant = getattr(cfg.text_config, "quantization_config", None) is not None
+        vision = getattr(cfg, "vision_config", None) is not None
     except Exception as e:  # noqa: BLE001
         log(f"Preflight: could not read the model config ({type(e).__name__}); continuing", "warn")
     size = n_params = 0
@@ -271,7 +287,7 @@ def _preflight(model_id, quant, token, gpu_total_gib):
     else:
         need, how = 0.0, ""
     if need and gpu_total_gib:
-        need += 0.8
+        need += 0.8 + (1.0 if vision and not prequant else 0.0)  # the vision encoder stays in 16-bit
         log(f"Preflight: needs about {need:.1f} GiB VRAM ({how}); GPU has {gpu_total_gib:.1f} GiB")
         if need > gpu_total_gib * 0.97:
             raise RuntimeError(
@@ -294,7 +310,77 @@ def _preflight(model_id, quant, token, gpu_total_gib):
             raise
         except Exception:  # noqa: BLE001
             pass
-    return prequant
+    return prequant, vision
+
+
+# ------------------------------------------------------------------ image input
+def decode_image(data_url):
+    """data: URL from the browser -> RGB PIL image no larger than MAX_IMG_SIDE. Raises ValueError with a readable message."""
+    m = re.match(r"data:image/(png|jpe?g|webp|gif|bmp);base64,(.+)$", data_url or "", re.S | re.I) if isinstance(data_url, str) else None
+    if not m:
+        raise ValueError("Unsupported image. Use PNG, JPEG, WebP, GIF or BMP.")
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except Exception:  # noqa: BLE001
+        raise ValueError("The image data is corrupted.") from None
+    if len(raw) > MAX_IMG_BYTES:
+        raise ValueError(f"Image is too large ({len(raw) / 1024 / 1024:.0f} MB). The limit is {MAX_IMG_BYTES // 1024 // 1024} MB.")
+    if DEMO:
+        return {"bytes": len(raw)}  # demo mode has no model, so skip decoding
+    try:
+        from PIL import Image, ImageOps
+
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
+        if im.mode in ("RGBA", "LA", "P"):  # flatten transparency onto white instead of black
+            im = im.convert("RGBA")
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            bg.paste(im, mask=im.getchannel("A"))
+            im = bg
+        else:
+            im = im.convert("RGB")
+        im.thumbnail((MAX_IMG_SIDE, MAX_IMG_SIDE), Image.LANCZOS)
+        if min(im.size) < 32:  # vision encoders need a few patches to work with
+            k = 32 / min(im.size)
+            im = im.resize((max(32, round(im.width * k)), max(32, round(im.height * k))), Image.LANCZOS)
+        return im
+    except Exception:  # noqa: BLE001
+        raise ValueError("Could not read the image file.") from None
+
+
+def prepare_messages(raw, vision):
+    """Validate the chat history from the browser. Images are accepted only when the loaded model is multimodal."""
+    out, total = [], 0
+    for m in raw:
+        role, content, imgs = m.get("role"), m.get("content") or "", m.get("images") or []
+        if role not in ("system", "user", "assistant") or not isinstance(content, str) or not isinstance(imgs, list):
+            raise ValueError("Malformed message.")
+        if imgs:
+            if not vision:
+                raise ValueError("This model can't read images. Load a multimodal model (for example Qwen3.5 9B) to use image input.")
+            if role != "user":
+                raise ValueError("Only user messages can carry images.")
+            if len(imgs) > MAX_IMAGES:
+                raise ValueError(f"At most {MAX_IMAGES} images per message.")
+            total += len(imgs)
+            if total > MAX_IMAGES_TOTAL:
+                raise ValueError(f"Too many images in this conversation (limit {MAX_IMAGES_TOTAL}). Clear the chat to start fresh.")
+        out.append({"role": role, "content": content, "images": [decode_image(x) for x in imgs]})
+    return out
+
+
+def to_chat_parts(messages):
+    """Our {role, content, images} messages -> the content-parts format that multimodal chat templates expect,
+    plus the flat list of images in the order their {"type": "image"} placeholders appear."""
+    chat_msgs, images = [], []
+    for m in messages:
+        parts = []
+        for im in m.get("images") or []:
+            parts.append({"type": "image"})
+            images.append(im)
+        if m["content"] or not parts:
+            parts.append({"type": "text", "text": m["content"]})
+        chat_msgs.append({"role": m["role"], "content": parts})
+    return chat_msgs, images
 
 
 class Engine:
@@ -306,6 +392,8 @@ class Engine:
         self.quant = ""
         self.model = None
         self.tok = None
+        self.proc = None     # AutoProcessor, only for multimodal models
+        self.vision = False  # True only when a multimodal model is loaded AND its processor works: unlocks image input
         self.load_t0 = 0.0
         self.load_secs = 0.0
         self.stop_flag = threading.Event()
@@ -355,6 +443,8 @@ class Engine:
     def _free(self):
         self.model = None
         self.tok = None
+        self.proc = None
+        self.vision = False
         if DEMO:
             self._demo_vram = 0.35
             return
@@ -389,6 +479,9 @@ class Engine:
                 time.sleep(0.6 * DEMO_SLOW)
                 self._demo_vram = {"fp16": 6.2, "8bit": 8.1, "4bit": 5.6}.get(quant, 5.6)
                 self.model, self.tok = object(), object()
+                self.vision = bool(DEMO_VISION.search(model_id))
+                if self.vision:
+                    log("Multimodal model detected (demo): image input unlocked", "ok")
             else:
                 import torch
                 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -398,9 +491,22 @@ class Engine:
                     raise RuntimeError("No GPU found. In Colab choose Runtime > Change runtime type > a GPU (L4 or A100 for 32B).")
                 cdtype = _compute_dtype(torch)
                 self.phase = "Checking memory and disk"
-                prequant = _preflight(model_id, quant, token, self.gpu()["total"])
+                prequant, vision = _preflight(model_id, quant, token, self.gpu()["total"])
+                proc = None
+                if vision:
+                    self.phase = "Loading image processor"
+                    try:
+                        from transformers import AutoProcessor
+
+                        proc = AutoProcessor.from_pretrained(model_id, token=token)
+                        if getattr(proc, "image_processor", None) is None or not hasattr(proc, "tokenizer"):
+                            raise ValueError("no image processor in this repo")
+                        log(f"Multimodal model: {type(proc).__name__} ready", "ok")
+                    except Exception as e:  # noqa: BLE001
+                        log(f"Multimodal model, but its image processor failed to load ({type(e).__name__}: {e}). Image input stays locked.", "warn")
+                        proc, vision = None, False
                 self.phase = "Loading tokenizer"
-                tok = AutoTokenizer.from_pretrained(model_id, token=token)
+                tok = proc.tokenizer if proc is not None else AutoTokenizer.from_pretrained(model_id, token=token)
                 if tok.pad_token is None:
                     tok.pad_token = tok.eos_token
                 n_gpu = torch.cuda.device_count()
@@ -420,14 +526,27 @@ class Engine:
                         bnb_4bit_quant_type="nf4",
                         bnb_4bit_use_double_quant=True,   # saves ~0.4 bit/param (about 1.6 GiB at 32B)
                         bnb_4bit_compute_dtype=cdtype,
+                        **({"llm_int8_skip_modules": VISION_SKIP} if vision else {}),
                     )
                 elif quant == "8bit":
-                    kw["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+                    kw["quantization_config"] = BitsAndBytesConfig(
+                        load_in_8bit=True, **({"llm_int8_skip_modules": VISION_SKIP} if vision else {}))
                 self.phase = "Downloading and loading weights"
                 log(f"Compute dtype {str(cdtype).replace('torch.', '')}, {n_gpu} GPU(s)")
-                model = AutoModelForCausalLM.from_pretrained(model_id, **kw)
+                model = None
+                if vision:
+                    try:
+                        import transformers
+
+                        vlm = getattr(transformers, "AutoModelForImageTextToText", None) or getattr(transformers, "AutoModelForMultimodalLM")
+                        model = vlm.from_pretrained(model_id, **kw)
+                    except (ValueError, KeyError, ImportError, AttributeError) as e:
+                        log(f"Could not load as a vision model ({type(e).__name__}: {e}). Loading it as text-only; image input stays locked.", "warn")
+                        proc, vision = None, False
+                if model is None:
+                    model = AutoModelForCausalLM.from_pretrained(model_id, **kw)
                 model.eval()
-                self.tok, self.model = tok, model
+                self.tok, self.model, self.proc, self.vision = tok, model, proc, vision
                 self.kv_per_tok = self._kv_bytes_per_token(model, cdtype)
                 self._free_cache()
                 cap = self._ctx_cap()
@@ -436,7 +555,7 @@ class Engine:
             self.load_secs = time.time() - self.load_t0
             self.phase = ""
             self.status = "ready"
-            log(f"Model ready in {self.load_secs:.0f}s, VRAM {self.gpu()['used']:.1f} GiB", "ok")
+            log(f"Model ready in {self.load_secs:.0f}s, VRAM {self.gpu()['used']:.1f} GiB" + (", image input unlocked" if self.vision else ""), "ok")
         except Exception as e:  # noqa: BLE001
             self._free()
             self.status, self.error, self.phase = "error", friendly(e), ""
@@ -462,6 +581,15 @@ class Engine:
             torch.cuda.empty_cache()
         except Exception:  # noqa: BLE001
             pass
+
+    def _ctx_limit(self):
+        """Longest context the model supports. Multimodal configs keep max_position_embeddings in text_config."""
+        c = self.model.config
+        for cand in (c, getattr(c, "text_config", None)):
+            v = getattr(cand, "max_position_embeddings", None)
+            if v:
+                return int(v)
+        return 4096
 
     def _ctx_cap(self):
         """How many tokens (prompt + reply) fit in the VRAM that is free right now. 0 = unknown."""
@@ -506,7 +634,11 @@ class Engine:
 
     def _demo_stream(self, messages, p):
         last = messages[-1]["content"].lower()
-        if "thread" in last or "process" in last:
+        n_img = len(messages[-1].get("images") or [])
+        if n_img:
+            text = (f"(demo) I received **{n_img} image{'s' if n_img > 1 else ''}** along with your message. "
+                    "A real multimodal model such as Qwen3.5 would describe what it sees here.\n")
+        elif "thread" in last or "process" in last:
             text = (
                 "A **process** is an independent program with its own memory space; a **thread** is a unit of "
                 "execution that lives *inside* a process and shares its memory.\n\n"
@@ -530,7 +662,26 @@ class Engine:
             self.gen["tps"] = self.gen["tokens"] / max(self.gen["elapsed"], 1e-3)
             yield w + ("" if i == len(words) - 1 else " ")
 
+    def _vision_inputs(self, messages):
+        """Multimodal prompt: chat template from the processor (with image placeholders), then text + pixels together."""
+        import torch
+
+        chat_msgs, images = to_chat_parts(messages)
+        proc = self.proc
+        try:
+            text = proc.apply_chat_template(chat_msgs, tokenize=False, add_generation_prompt=True)
+        except Exception:  # template rejects the system role: fold it into the first user turn
+            if chat_msgs and chat_msgs[0]["role"] == "system":
+                sys_parts = chat_msgs.pop(0)["content"]
+                if chat_msgs:
+                    chat_msgs[0]["content"] = sys_parts + chat_msgs[0]["content"]
+            text = proc.apply_chat_template(chat_msgs, tokenize=False, add_generation_prompt=True)
+        inputs = proc(text=[text], images=images or None, return_tensors="pt", add_special_tokens=False)
+        return inputs.to("cuda", dtype=_compute_dtype(torch))  # only floating tensors (pixel values) are cast
+
     def _inputs(self, messages):
+        if self.vision:
+            return self._vision_inputs(messages)
         tok = self.tok
         try:
             text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -566,7 +717,7 @@ class Engine:
 
         inputs = self._inputs(messages)
         n_prompt = int(inputs["input_ids"].shape[1])
-        ctx = getattr(self.model.config, "max_position_embeddings", 4096) or 4096
+        ctx = self._ctx_limit()
         cap = self._ctx_cap()  # limited by free VRAM, which is what runs out first with a 32B model
         if cap:
             ctx = min(ctx, cap)
@@ -663,6 +814,7 @@ def state():
         load_secs=(time.time() - eng.load_t0) if eng.status == "loading" else eng.load_secs,
         gpu=gpu,
         gen=eng.gen,
+        vision=bool(eng.vision),
         demo=DEMO,
         version=VERSION,
         system=eng.system(),
@@ -715,6 +867,10 @@ def chat():
     if not msgs or msgs[-1].get("role") != "user":
         return jsonify(error="Last message must be from the user."), 400
     params = d.get("params") or {}
+    try:  # images are accepted only if the loaded model is multimodal
+        msgs = prepare_messages(msgs, eng.vision)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
 
     def gen():
         try:

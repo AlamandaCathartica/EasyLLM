@@ -486,10 +486,30 @@
 
   .dock{width:100%;max-width:1000px;margin:0 auto;padding:8px 24px 20px;}
   @media (max-width:699px){.col{padding:12px 14px 8px;}.dock{padding:6px 12px 12px;}.msg.user{max-width:90%;}}
-  .composer{display:flex;align-items:flex-end;gap:8px;background:var(--md-sys-color-surface-container-high);border-radius:28px;padding:6px 6px 6px 22px;}
+  .composer{display:flex;flex-wrap:wrap;align-items:flex-end;gap:4px;background:var(--md-sys-color-surface-container-high);border-radius:28px;padding:6px;}
   .composer:focus-within{box-shadow:inset 0 0 0 2px var(--md-sys-color-primary);}
-  .composer textarea{flex:1;border:0;outline:0;resize:none;background:transparent;color:var(--md-sys-color-on-surface);
+  .composer.dragover{box-shadow:inset 0 0 0 2px var(--md-sys-color-primary);background:color-mix(in srgb,var(--md-sys-color-primary) 12%,var(--md-sys-color-surface-container-high));}
+  .composer textarea{flex:1;min-width:0;border:0;outline:0;resize:none;background:transparent;color:var(--md-sys-color-on-surface);
     font:400 16px/24px var(--font);letter-spacing:.3px;padding:12px 0;max-height:200px;min-height:48px;}
+  /* image input: only usable with a multimodal model, otherwise shown locked */
+  .attachbtn{width:48px;height:48px;color:var(--md-sys-color-on-surface-variant);}
+  .attachbtn.locked{opacity:.38;cursor:not-allowed;}
+  .attachbtn.locked:hover{background:transparent;}
+  .attachbtn:not(.locked){color:var(--md-sys-color-primary);}
+  .attach-strip{flex:0 0 100%;order:-1;display:flex;flex-wrap:wrap;gap:8px;padding:8px 8px 2px 12px;}
+  .attach-strip:empty{display:none;}
+  .thumb{position:relative;width:68px;height:68px;border-radius:14px;overflow:hidden;background:var(--md-sys-color-surface-container-highest);}
+  .thumb img{width:100%;height:100%;object-fit:cover;display:block;}
+  .thumb button{position:absolute;top:3px;right:3px;width:22px;height:22px;padding:0;border:0;border-radius:50%;cursor:pointer;
+    display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.62);color:#fff;}
+  .thumb button:hover{background:rgba(0,0,0,.82);}
+  .thumb button svg{width:13px;height:13px;}
+  .thumbs{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;}
+  .mimg{display:block;max-width:min(100%,240px);max-height:180px;border-radius:16px;object-fit:cover;background:var(--md-sys-color-surface-container-highest);}
+  .lostimg{padding:6px 12px;border-radius:12px;font:400 12px/16px var(--font);letter-spacing:.4px;
+    background:var(--md-sys-color-surface-container-highest);color:var(--md-sys-color-on-surface-variant);}
+  .vtag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:6px;font:500 11px/16px var(--font);letter-spacing:.4px;
+    background:var(--md-sys-color-tertiary-container);color:var(--md-sys-color-on-tertiary-container);flex:none;}
   .composer textarea::placeholder{color:var(--md-sys-color-on-surface-variant);}
   .composer textarea:disabled{opacity:.6;}
   .sendbtn{width:48px;height:48px;border:0;border-radius:50%;cursor:pointer;flex:none;display:inline-flex;align-items:center;justify-content:center;
@@ -557,7 +577,10 @@
   <main class="msgs" id="msgs"><div class="col" id="col"></div></main>
 
   <div class="dock">
-    <div class="composer">
+    <div class="composer" id="composer">
+      <div class="attach-strip" id="attachStrip"></div>
+      <button class="iconbtn attachbtn locked" id="attachBtn" type="button" aria-label="Attach image" aria-disabled="true"></button>
+      <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple hidden />
       <textarea id="input" rows="1" placeholder="Load a model to start chatting" disabled></textarea>
       <button class="sendbtn" id="sendBtn" type="button" aria-label="Send" disabled></button>
     </div>
@@ -661,6 +684,7 @@ const IC = {
   tune: '<svg class="ic" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>',
   minus: '<svg class="ic" viewBox="0 0 24 24"><path d="M5 12h14"/></svg>',
   expand: '<svg class="ic" viewBox="0 0 24 24"><path d="M7 14l5-5 5 5"/></svg>',
+  image: '<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-8 9"/></svg>',
   chat: '<svg class="ic" style="width:44px;height:44px;opacity:.7" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.4A8 8 0 1 1 21 12z"/></svg>',
 };
 
@@ -673,6 +697,10 @@ const PRESETS = [
     ["Qwen/Qwen2.5-7B-Instruct", "Qwen2.5 7B Instruct", 7.6],
     ["mistralai/Mistral-7B-Instruct-v0.3", "Mistral 7B Instruct v0.3", 7.2],
     ["meta-llama/Llama-3.1-8B-Instruct", "Llama 3.1 8B Instruct (gated)", 8.0]]],
+  ["Multimodal: can read images  (image input unlocks after loading)", [
+    ["Qwen/Qwen3.5-9B", "Qwen3.5 9B (vision)", 9.4],
+    ["Qwen/Qwen3.5-4B", "Qwen3.5 4B (vision)", 4.5],
+    ["Qwen/Qwen3.5-2B", "Qwen3.5 2B (vision)", 2.3]]],
   ["12B to 13B  (4-bit only)", [
     ["mistralai/Mistral-Nemo-Instruct-2407", "Mistral Nemo 12B Instruct", 12.2],
     ["NousResearch/Llama-2-13b-chat-hf", "Llama 2 13B Chat", 13.0]]],
@@ -698,7 +726,8 @@ let ST = { status: "idle", gpu: { total: 0, used: 0, name: "" }, gen: {}, system
 let chat = [];
 try { chat = JSON.parse(localStorage.getItem("easyllm-chat") || "[]"); } catch (e) { chat = []; }
 let busy = false, fails = 0, logSeq = 0;
-const saveChat = () => { try { localStorage.setItem("easyllm-chat", JSON.stringify(chat.slice(-60))); } catch (e) {} };
+// image bytes are kept in memory only (they would overflow localStorage); a reloaded chat just remembers how many there were
+const saveChat = () => { try { localStorage.setItem("easyllm-chat", JSON.stringify(chat.slice(-60).map((m) => m.images ? { ...m, images: undefined, imgCount: m.images.length } : m))); } catch (e) {} };
 
 /* ---------------------------------------------------------------- helpers */
 function toast(msg, ms = 4000) {
@@ -824,7 +853,12 @@ const msgsEl = $("#msgs"), col = $("#col");
 function scrollChat(force) { if (force || msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight < 160) msgsEl.scrollTop = msgsEl.scrollHeight; }
 function msgHtml(m, i) {
   const last = i === chat.length - 1;
-  if (m.role === "user") return `<div class="msg user" data-i="${i}"><div class="bubble">${esc(m.content)}</div></div>`;
+  if (m.role === "user") {
+    const imgs = (m.images || []).filter((u) => /^data:image\//.test(u)).map((u) => `<img class="mimg" src="${u}" alt="attached image" />`).join("");
+    const lost = !imgs && m.imgCount ? `<span class="lostimg">${m.imgCount} image${m.imgCount > 1 ? "s" : ""} not kept after reload</span>` : "";
+    return `<div class="msg user" data-i="${i}">${imgs || lost ? `<div class="thumbs">${imgs || lost}</div>` : ""}` +
+      (m.content ? `<div class="bubble">${esc(m.content)}</div>` : "") + `</div>`;
+  }
   const live = busy && last;
   const stats = m.stats ? `<span class="mono t-small">${m.stats.tokens} tokens · ${m.stats.tps.toFixed(1)} tok/s${m.stopped ? " · stopped" : ""}</span>` : "";
   const acts = live ? "" : `${stats}<button class="iconbtn" data-copy="${i}" title="Copy" aria-label="Copy">${IC.copy}</button>` +
@@ -836,7 +870,7 @@ function renderChat() {
   if (!chat.length) {
     const ready = ST.status === "ready", loading = ST.status === "loading";
     col.innerHTML = `<div class="welcome">${IC.chat}<h2>${ready ? "How can I help?" : loading ? "Loading model…" : "No model loaded"}</h2>` +
-      `<p class="t-body">${ready ? "Your model is ready. Type a message below." : loading ? "This can take a few minutes the first time while weights download." : "Open Settings, pick a model and press Load model."}</p>` +
+      `<p class="t-body">${ready ? (ST.vision ? "Your model can see images. Type a message, or attach, paste or drop an image." : "Your model is ready. Type a message below.") : loading ? "This can take a few minutes the first time while weights download." : "Open Settings, pick a model and press Load model."}</p>` +
       (ready || loading ? "" : `<button class="btn tonal" id="openSettings" type="button">${IC.tune}Open settings</button>`) + `</div>`;
     const b = $("#openSettings"); if (b) b.onclick = () => setOpen(true);
   } else col.innerHTML = chat.map(msgHtml).join("");
@@ -855,19 +889,27 @@ col.addEventListener("click", (e) => {
 $("#btnClear").onclick = () => { if (busy) return; chat = []; saveChat(); renderChat(); };
 $("#btnExport").onclick = () => {
   if (!chat.length) return toast("Nothing to export yet");
-  const txt = chat.map((m) => `**${m.role === "user" ? "You" : "Assistant"}:**\n\n${m.content}`).join("\n\n---\n\n");
+  const note = (m) => { const n = (m.images || []).length || m.imgCount || 0; return n ? `[${n} image${n > 1 ? "s" : ""} attached]\n\n` : ""; };
+  const txt = chat.map((m) => `**${m.role === "user" ? "You" : "Assistant"}:**\n\n${note(m)}${m.content}`).join("\n\n---\n\n");
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([txt], { type: "text/markdown" })); a.download = "chat.md"; a.click();
 };
 
-async function send(text) {
+async function send(text, images) {
   if (busy || ST.status !== "ready") return;
-  if (text) chat.push({ role: "user", content: text });
+  if (text || (images && images.length)) chat.push({ role: "user", content: text || "", ...(images && images.length ? { images } : {}) });
   if (!chat.length || chat[chat.length - 1].role !== "user") return;
   const a = { role: "assistant", content: "" };
   chat.push(a); busy = true; renderChat(); updateUI();
   const msgs = [];
   if (cfg.system.trim()) msgs.push({ role: "system", content: cfg.system.trim() });
-  chat.slice(0, -1).forEach((m) => msgs.push({ role: m.role, content: m.content }));
+  let dropped = 0;   // images are only sent to a multimodal model; the server refuses them otherwise
+  chat.slice(0, -1).forEach((m) => {
+    const o = { role: m.role, content: m.content };
+    if (m.images && m.images.length) { if (ST.vision) o.images = m.images; else dropped += m.images.length; }
+    if (!o.content && !o.images) o.content = "[image omitted]";
+    msgs.push(o);
+  });
+  if (dropped) toast("This model can't read images, so earlier images were left out.", 5000);
   try {
     const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messages: msgs, params: { max_new_tokens: cfg.max, temperature: cfg.temp, top_p: cfg.top_p, repetition_penalty: cfg.rep } }) });
@@ -890,12 +932,64 @@ async function send(text) {
 }
 $("#sendBtn").onclick = () => {
   if (busy) return api("/api/stop", {}).catch(() => {});
-  const t = $("#input").value.trim(); if (!t) return;
-  $("#input").value = ""; autosize(); send(t);
+  const t = $("#input").value.trim(), imgs = ST.vision ? pending : [];
+  if (!t && !imgs.length) return;
+  pending = []; renderStrip();
+  $("#input").value = ""; autosize(); send(t, imgs);
 };
 $("#input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) $("#sendBtn").click(); } });
 const autosize = () => { const t = $("#input"); t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 200) + "px"; };
 $("#input").addEventListener("input", () => { autosize(); updateUI(); });
+
+/* ---------------------------------------------------------------- image input (multimodal models only) */
+const MAX_IMG = 4, MAX_SIDE = 896;
+let pending = [];                      // data URLs waiting to be sent with the next message
+const LOCK_MSG = () => ST.status === "ready" || ST.status === "generating"
+  ? "This model can't read images. Load a multimodal model (for example Qwen3.5 9B) to unlock image input."
+  : "Image input unlocks when a multimodal model (for example Qwen3.5 9B) is loaded.";
+const canAttach = () => ST.vision && ST.status === "ready" && !busy;
+$("#attachBtn").innerHTML = IC.image;
+
+/* shrink in the browser: keeps uploads small and the model's image-token count in check */
+async function prepImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error("Could not read " + (file.name || "that image"))); i.src = url; });
+    if (!img.naturalWidth || !img.naturalHeight) throw new Error("Could not read " + (file.name || "that image"));
+    const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, w, h); x.drawImage(img, 0, 0, w, h);   // white behind transparent PNGs
+    return c.toDataURL("image/jpeg", 0.88);
+  } finally { URL.revokeObjectURL(url); }
+}
+async function addFiles(files) {
+  if (!canAttach()) return toast(LOCK_MSG(), 5000);
+  const imgs = [...files].filter((f) => f.type.startsWith("image/"));
+  if (!imgs.length) return toast("That is not an image file");
+  const room = MAX_IMG - pending.length;
+  if (room <= 0) return toast(`At most ${MAX_IMG} images per message`);
+  if (imgs.length > room) toast(`At most ${MAX_IMG} images per message; added the first ${room}`);
+  for (const f of imgs.slice(0, room)) {
+    try { pending.push(await prepImage(f)); } catch (e) { toast(e.message); }
+  }
+  renderStrip(); updateUI(); $("#input").focus();
+}
+function renderStrip() {
+  $("#attachStrip").innerHTML = pending.map((u, i) =>
+    `<div class="thumb"><img src="${u}" alt="attachment ${i + 1}" /><button type="button" data-rm="${i}" title="Remove" aria-label="Remove image">${IC.close}</button></div>`).join("");
+}
+$("#attachStrip").addEventListener("click", (e) => { const b = e.target.closest("[data-rm]"); if (b) { pending.splice(+b.dataset.rm, 1); renderStrip(); updateUI(); } });
+$("#attachBtn").onclick = () => { if (!canAttach()) return toast(busy ? "Wait for the reply to finish" : LOCK_MSG(), 5000); $("#fileInput").click(); };
+$("#fileInput").onchange = (e) => { const f = [...e.target.files]; e.target.value = ""; addFiles(f); };
+$("#input").addEventListener("paste", (e) => {
+  const f = [...(e.clipboardData?.files || [])].filter((x) => x.type.startsWith("image/"));
+  if (f.length) { e.preventDefault(); addFiles(f); }
+});
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); $("#composer").classList.toggle("dragover", canAttach()); });
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("#composer").classList.remove("dragover"); });
+addEventListener("drop", (e) => { if (!hasFiles(e)) return; e.preventDefault(); $("#composer").classList.remove("dragover"); addFiles(e.dataTransfer.files); });
 
 /* ---------------------------------------------------------------- load / unload */
 $$("[data-act]").forEach((b) => b.onclick = async () => {
@@ -915,7 +1009,7 @@ function updateUI() {
   const s = ST.status, gpu = ST.gpu, tot = gpu.total || 0, used = gpu.used || 0;
   const [cls, label] = CHIP[s] || CHIP.idle;
   $("#statusChip").className = "status " + cls; $("#statusChip").textContent = busy && s === "ready" ? "Generating" : label;
-  $("#phaseText").textContent = s === "loading" ? `${ST.phase} · ${fmtT(ST.load_secs)}` : (s === "ready" || s === "generating") ? `${ST.model} (${ST.quant})` : "";
+  $("#phaseText").textContent = s === "loading" ? `${ST.phase} · ${fmtT(ST.load_secs)}` : (s === "ready" || s === "generating") ? `${ST.model} (${ST.quant})${ST.vision ? " · vision" : ""}` : "";
   $("#vramText").textContent = tot ? `${used.toFixed(1)}/${tot.toFixed(0)} GiB` : "";
   $("#loadbar").classList.toggle("on", s === "loading");
   $("#runError").textContent = s === "error" ? ST.error : "";
@@ -927,7 +1021,11 @@ function updateUI() {
   inp.placeholder = s === "ready" ? "Message the model…" : s === "loading" ? "Model is loading…" : "Load a model to start chatting";
   sb.className = "sendbtn" + (busy ? " stop" : ""); sb.innerHTML = busy ? IC.stop : IC.send;
   sb.setAttribute("aria-label", busy ? "Stop" : "Send");
-  sb.disabled = busy ? false : !(s === "ready" && inp.value.trim());
+  sb.disabled = busy ? false : !(s === "ready" && (inp.value.trim() || (ST.vision && pending.length)));
+  const ab = $("#attachBtn"), open = canAttach();
+  ab.classList.toggle("locked", !open); ab.setAttribute("aria-disabled", String(!open));
+  ab.title = open ? "Attach an image (or paste / drop one)" : busy ? "Wait for the reply to finish" : LOCK_MSG();
+  ab.setAttribute("aria-label", ab.title);
 }
 
 /* ---------------------------------------------------------------- log */
@@ -948,10 +1046,12 @@ async function pollLog() {
 $("#logClear").onclick = () => { $("#logbox").innerHTML = ""; };
 
 /* ---------------------------------------------------------------- polling + connection dialog */
-let prevStatus = "", firstPoll = true;
+let prevStatus = "", prevVision = false, firstPoll = true;
 async function poll() {
   try {
     ST = await api("/api/state"); fails = 0; $("#connScrim").classList.remove("show");
+    if (ST.vision !== prevVision) { prevVision = ST.vision; $("#snack").classList.remove("show"); }   // a stale "locked" hint must not outlive the lock
+    if (!ST.vision && pending.length) { pending = []; renderStrip(); toast("Attached images removed: the loaded model can't read images."); }
     if (ST.status !== prevStatus) { prevStatus = ST.status; fit(); if (!busy) renderChat(); }
     if (firstPoll) { firstPoll = false; if (ST.status === "idle" || ST.status === "error") setOpen(true); }
     updateUI(); pollLog();

@@ -17,6 +17,7 @@ A simple chat interface for running **LLMs up to 13B** on a small GPU. It runs i
 
 **Chat**
 - **Image input for multimodal models** (for example Qwen3.5 9B). Attach, paste or drag in up to 4 images per message and ask about them. The image button is locked until a multimodal model is loaded, and the server refuses images for text-only models.
+- **Thinking switch** (Settings > Generation) for models with a thinking mode such as Qwen3.5. Turn it off for faster, shorter replies. When it is on, the reasoning appears in a collapsible "Thought process" block and is not sent back as chat history. The switch is locked for models that have no thinking mode.
 - Wide chat view with streaming replies, Markdown and code blocks, copy, regenerate and stop.
 - System prompt, max new tokens, temperature, top-p and repetition penalty in the Settings dialog.
 - Tokens and speed shown under each reply. Export or clear the chat any time.

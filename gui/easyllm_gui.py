@@ -43,6 +43,7 @@ MAX_IMG_BYTES = 12 * 1024 * 1024
 # bitsandbytes must not quantize the vision encoder / projector / output head: it hurts quality and can break the model.
 VISION_SKIP = ["visual", "vision_tower", "vision_model", "multi_modal_projector", "lm_head"]
 # demo mode only: pretend these model names are multimodal
+DEMO_THINK = re.compile(r"qwen3", re.I)
 DEMO_VISION = re.compile(r"qwen3[._-]?5|[-_]vl\b|vision|llava|gemma[-_]?3|pixtral|llama[-_]?4", re.I)
 try:
     VERSION = open(os.path.join(ROOT, "VERSION"), encoding="utf-8").read().strip()
@@ -394,6 +395,8 @@ class Engine:
         self.tok = None
         self.proc = None     # AutoProcessor, only for multimodal models
         self.vision = False  # True only when a multimodal model is loaded AND its processor works: unlocks image input
+        self.think_ok = False  # True when the model's chat template has an enable_thinking switch (Qwen3 / Qwen3.5 ...)
+        self.last_prompt = ""
         self.load_t0 = 0.0
         self.load_secs = 0.0
         self.stop_flag = threading.Event()
@@ -445,6 +448,7 @@ class Engine:
         self.tok = None
         self.proc = None
         self.vision = False
+        self.think_ok = False
         if DEMO:
             self._demo_vram = 0.35
             return
@@ -480,6 +484,7 @@ class Engine:
                 self._demo_vram = {"fp16": 6.2, "8bit": 8.1, "4bit": 5.6}.get(quant, 5.6)
                 self.model, self.tok = object(), object()
                 self.vision = bool(DEMO_VISION.search(model_id))
+                self.think_ok = bool(DEMO_THINK.search(model_id))
                 if self.vision:
                     log("Multimodal model detected (demo): image input unlocked", "ok")
             else:
@@ -547,6 +552,10 @@ class Engine:
                     model = AutoModelForCausalLM.from_pretrained(model_id, **kw)
                 model.eval()
                 self.tok, self.model, self.proc, self.vision = tok, model, proc, vision
+                tmpl = (getattr(proc, "chat_template", None) if proc is not None else None) or getattr(tok, "chat_template", None)
+                self.think_ok = "enable_thinking" in str(tmpl or "")
+                if self.think_ok:
+                    log("This model has a thinking mode: the Thinking switch in Settings is available", "ok")
                 self.kv_per_tok = self._kv_bytes_per_token(model, cdtype)
                 self._free_cache()
                 cap = self._ctx_cap()
@@ -650,6 +659,8 @@ class Engine:
             )
         else:
             text = "This is a **demo** reply. Load a real model in Colab to get real answers.\n"
+        if self.think_ok and p.get("thinking", True):
+            text = "<think>\nThe user wants an answer. Let me work through it step by step before replying.\n</think>\n\n" + text
         words = text.split(" ")
         self.gen = {"prompt": 48, "tokens": 0, "tps": 0.0, "elapsed": 0.0, "max": int(p.get("max_new_tokens", 512))}
         t0 = time.time()
@@ -662,36 +673,42 @@ class Engine:
             self.gen["tps"] = self.gen["tokens"] / max(self.gen["elapsed"], 1e-3)
             yield w + ("" if i == len(words) - 1 else " ")
 
-    def _vision_inputs(self, messages):
+    def _think_kw(self, p):
+        """chat-template kwargs: switch thinking off when the user asked for it and the template supports it."""
+        return {"enable_thinking": False} if self.think_ok and not (p or {}).get("thinking", True) else {}
+
+    def _vision_inputs(self, messages, p=None):
         """Multimodal prompt: chat template from the processor (with image placeholders), then text + pixels together."""
         import torch
 
         chat_msgs, images = to_chat_parts(messages)
-        proc = self.proc
+        proc, tk = self.proc, self._think_kw(p)
         try:
-            text = proc.apply_chat_template(chat_msgs, tokenize=False, add_generation_prompt=True)
+            text = proc.apply_chat_template(chat_msgs, tokenize=False, add_generation_prompt=True, **tk)
         except Exception:  # template rejects the system role: fold it into the first user turn
             if chat_msgs and chat_msgs[0]["role"] == "system":
                 sys_parts = chat_msgs.pop(0)["content"]
                 if chat_msgs:
                     chat_msgs[0]["content"] = sys_parts + chat_msgs[0]["content"]
-            text = proc.apply_chat_template(chat_msgs, tokenize=False, add_generation_prompt=True)
+            text = proc.apply_chat_template(chat_msgs, tokenize=False, add_generation_prompt=True, **tk)
+        self.last_prompt = text
         inputs = proc(text=[text], images=images or None, return_tensors="pt", add_special_tokens=False)
         return inputs.to("cuda", dtype=_compute_dtype(torch))  # only floating tensors (pixel values) are cast
 
-    def _inputs(self, messages):
+    def _inputs(self, messages, p=None):
         if self.vision:
-            return self._vision_inputs(messages)
-        tok = self.tok
+            return self._vision_inputs(messages, p)
+        tok, tk = self.tok, self._think_kw(p)
         try:
-            text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **tk)
         except Exception:  # template rejects the system role: fold it into the first user turn
             msgs = [dict(m) for m in messages]
             if msgs and msgs[0]["role"] == "system":
                 sys_txt = msgs.pop(0)["content"]
                 if msgs:
                     msgs[0]["content"] = sys_txt + "\n\n" + msgs[0]["content"]
-            text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **tk)
+        self.last_prompt = text
         return tok(text, return_tensors="pt", add_special_tokens=False).to("cuda")
 
     def _real_stream(self, messages, p):
@@ -715,7 +732,7 @@ class Engine:
                     self.n += int(value.numel())
                 super().put(value)
 
-        inputs = self._inputs(messages)
+        inputs = self._inputs(messages, p)
         n_prompt = int(inputs["input_ids"].shape[1])
         ctx = self._ctx_limit()
         cap = self._ctx_cap()  # limited by free VRAM, which is what runs out first with a 32B model
@@ -755,6 +772,8 @@ class Engine:
         t0 = time.time()
         th = threading.Thread(target=run, daemon=True)
         th.start()
+        if self.think_ok and self.last_prompt.rstrip().endswith("<think>"):
+            yield "<think>\n"
         for chunk in streamer:
             self.gen["tokens"] = streamer.n
             self.gen["elapsed"] = time.time() - t0
@@ -815,6 +834,7 @@ def state():
         gpu=gpu,
         gen=eng.gen,
         vision=bool(eng.vision),
+        thinking_ctl=bool(eng.think_ok),
         demo=DEMO,
         version=VERSION,
         system=eng.system(),

@@ -508,6 +508,13 @@
   .mimg{display:block;max-width:min(100%,240px);max-height:180px;border-radius:16px;object-fit:cover;background:var(--md-sys-color-surface-container-highest);}
   .lostimg{padding:6px 12px;border-radius:12px;font:400 12px/16px var(--font);letter-spacing:.4px;
     background:var(--md-sys-color-surface-container-highest);color:var(--md-sys-color-on-surface-variant);}
+  details.think{margin:0 0 12px;border-radius:16px;background:var(--md-sys-color-surface-container);color:var(--md-sys-color-on-surface-variant);}
+  details.think > summary{cursor:pointer;list-style:none;padding:10px 16px;font:500 13px/20px var(--font);letter-spacing:.2px;}
+  details.think > summary::-webkit-details-marker{display:none;}
+  details.think > summary::before{content:"";display:inline-block;width:6px;height:6px;margin:0 10px 2px 2px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg);transition:transform .15s;}
+  details.think[open] > summary::before{transform:rotate(45deg);}
+  details.think > div{padding:0 16px 12px;font:400 14px/22px var(--font);}
+  details.think > div p:last-child{margin-bottom:0;}
   .vtag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:6px;font:500 11px/16px var(--font);letter-spacing:.4px;
     background:var(--md-sys-color-tertiary-container);color:var(--md-sys-color-on-tertiary-container);flex:none;}
   .composer textarea::placeholder{color:var(--md-sys-color-on-surface-variant);}
@@ -621,6 +628,10 @@
       <div class="sheet-col">
         <h3>Generation</h3>
         <label class="field"><textarea id="system" rows="4" placeholder=" " style="min-height:120px"></textarea><span>System prompt</span></label>
+        <label class="sw-row" for="think">
+          <span class="sw-text"><span class="t-body">Thinking</span><small id="thinkHint"></small></span>
+          <span class="switch"><input type="checkbox" id="think" /><i></i></span>
+        </label>
         <div class="slider-row"><span class="row-label t-body">Max new tokens</span><span class="row-value t-body" id="v_max"></span>
           <input type="range" id="r_max" min="64" max="2048" step="32" /></div>
         <div class="slider-row"><span class="row-label t-body">Temperature <span class="t-small" style="color:var(--md-sys-color-on-surface-variant)">(0 = greedy)</span></span><span class="row-value t-body" id="v_temp"></span>
@@ -716,8 +727,8 @@ const GIB = 1024 ** 3;
 
 /* ---------------------------------------------------------------- settings */
 const DEF = { preset: "Qwen/Qwen2.5-7B-Instruct", custom: "", quant: "4bit", system: "You are a helpful assistant.",
-              max: 512, temp: 0.7, top_p: 0.9, rep: 1.05 };
-const GEN_KEYS = ["system", "max", "temp", "top_p", "rep"];
+              max: 512, temp: 0.7, top_p: 0.9, rep: 1.05, think: true };
+const GEN_KEYS = ["system", "think", "max", "temp", "top_p", "rep"];
 let cfg = { ...DEF };
 try { Object.assign(cfg, JSON.parse(localStorage.getItem("easyllm-cfg") || "{}")); } catch (e) {}
 const saveCfg = () => { try { localStorage.setItem("easyllm-cfg", JSON.stringify(cfg)); } catch (e) {} };
@@ -762,6 +773,13 @@ function md(src) {
       return `<p>${lines.map(inline).join("<br>")}</p>`;
     }).join("");
   }).join("");
+}
+
+/* reasoning models write <think>...</think> before the answer: show it as a collapsible block, never feed it back as history */
+function splitThink(src) {
+  const m = /^\s*<think>([\s\S]*?)(<\/think>|$)/.exec(src);
+  if (!m) return { think: "", answer: src, open: false };
+  return { think: m[1].trim(), answer: src.slice(m[0].length).replace(/^\s+/, ""), open: !m[2] };
 }
 
 /* ---------------------------------------------------------------- theme */
@@ -810,7 +828,8 @@ const paintSliders = () => SL.forEach(([k, f]) => {
 });
 SL.forEach(([k]) => { $("#r_" + k).oninput = (e) => { cfg[k] = +e.target.value; paintSliders(); saveCfg(); }; });
 paintSliders();
-$("#resetGen").onclick = () => { GEN_KEYS.forEach((k) => cfg[k] = DEF[k]); $("#system").value = cfg.system; paintSliders(); saveCfg(); };
+$("#resetGen").onclick = () => { GEN_KEYS.forEach((k) => cfg[k] = DEF[k]); $("#system").value = cfg.system; paintSliders(); saveCfg(); updateUI(); };
+$("#think").onchange = (e) => { cfg.think = e.target.checked; saveCfg(); };
 const paintQuant = () => $$("#quantSeg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.val === cfg.quant)));
 $$("#quantSeg button").forEach((b) => b.onclick = () => { cfg.quant = b.dataset.val; paintQuant(); saveCfg(); fit(); });
 sel.onchange = () => { cfg.preset = sel.value; saveCfg(); fit(); };
@@ -863,7 +882,9 @@ function msgHtml(m, i) {
   const stats = m.stats ? `<span class="mono t-small">${m.stats.tokens} tokens · ${m.stats.tps.toFixed(1)} tok/s${m.stopped ? " · stopped" : ""}</span>` : "";
   const acts = live ? "" : `${stats}<button class="iconbtn" data-copy="${i}" title="Copy" aria-label="Copy">${IC.copy}</button>` +
     (last ? `<button class="iconbtn" data-redo title="Regenerate" aria-label="Regenerate">${IC.redo}</button>` : "");
-  return `<div class="msg assistant" data-i="${i}"><div class="bubble">${md(m.content) || ""}${live ? '<span class="cursor"></span>' : ""}</div>` +
+  const t = splitThink(m.content);
+  const thinkHtml = t.think || t.open ? `<details class="think"${t.open ? " open" : ""}><summary>${t.open ? "Thinking…" : "Thought process"}</summary><div>${md(t.think)}</div></details>` : "";
+  return `<div class="msg assistant" data-i="${i}"><div class="bubble">${thinkHtml}${md(t.answer) || ""}${live ? '<span class="cursor"></span>' : ""}</div>` +
     (m.error ? `<div class="banner error t-body">${esc(m.error)}</div>` : "") + `<div class="meta">${acts}</div></div>`;
 }
 function renderChat() {
@@ -883,7 +904,7 @@ function renderLast() {
 }
 col.addEventListener("click", (e) => {
   const c = e.target.closest("[data-copy]"), r = e.target.closest("[data-redo]");
-  if (c) navigator.clipboard?.writeText(chat[+c.dataset.copy].content).then(() => toast("Copied"), () => toast("Copy failed"));
+  if (c) navigator.clipboard?.writeText(splitThink(chat[+c.dataset.copy].content).answer).then(() => toast("Copied"), () => toast("Copy failed"));
   if (r && !busy) { chat.pop(); send(null); }
 });
 $("#btnClear").onclick = () => { if (busy) return; chat = []; saveChat(); renderChat(); };
@@ -904,7 +925,7 @@ async function send(text, images) {
   if (cfg.system.trim()) msgs.push({ role: "system", content: cfg.system.trim() });
   let dropped = 0;   // images are only sent to a multimodal model; the server refuses them otherwise
   chat.slice(0, -1).forEach((m) => {
-    const o = { role: m.role, content: m.content };
+    const o = { role: m.role, content: m.role === "assistant" ? splitThink(m.content).answer : m.content };
     if (m.images && m.images.length) { if (ST.vision) o.images = m.images; else dropped += m.images.length; }
     if (!o.content && !o.images) o.content = "[image omitted]";
     msgs.push(o);
@@ -912,7 +933,7 @@ async function send(text, images) {
   if (dropped) toast("This model can't read images, so earlier images were left out.", 5000);
   try {
     const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages: msgs, params: { max_new_tokens: cfg.max, temperature: cfg.temp, top_p: cfg.top_p, repetition_penalty: cfg.rep } }) });
+      body: JSON.stringify({ messages: msgs, params: { thinking: cfg.think, max_new_tokens: cfg.max, temperature: cfg.temp, top_p: cfg.top_p, repetition_penalty: cfg.rep } }) });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
     const rd = res.body.getReader(), dec = new TextDecoder(); let buf = "";
     for (;;) {
@@ -1022,6 +1043,10 @@ function updateUI() {
   sb.className = "sendbtn" + (busy ? " stop" : ""); sb.innerHTML = busy ? IC.stop : IC.send;
   sb.setAttribute("aria-label", busy ? "Stop" : "Send");
   sb.disabled = busy ? false : !(s === "ready" && (inp.value.trim() || (ST.vision && pending.length)));
+  const tc = $("#think");   // only models whose chat template has a thinking switch can use it
+  tc.checked = ST.thinking_ctl ? cfg.think : false; tc.disabled = !ST.thinking_ctl;
+  $("#thinkHint").textContent = ST.thinking_ctl ? "Let the model reason before it answers. Turn off for faster, shorter replies."
+    : (s === "ready" || s === "generating") ? "The loaded model has no thinking mode." : "Unlocks for models with a thinking mode (for example Qwen3.5).";
   const ab = $("#attachBtn"), open = canAttach();
   ab.classList.toggle("locked", !open); ab.setAttribute("aria-disabled", String(!open));
   ab.title = open ? "Attach an image (or paste / drop one)" : busy ? "Wait for the reply to finish" : LOCK_MSG();
